@@ -5,6 +5,7 @@ const metadata = resource + "/.well-known/oauth-protected-resource";
 const clientId = "6c583d07-b224-44dd-865d-b3fea5df7cc4";
 const apiKey = "sb_publishable_r_fuuzXZuV0zvvU_Zvdplg_e9xivkC9";
 const maxFileBytes = 10 * 1024 * 1024;
+const maxVideoBytes = 40 * 1024 * 1024;
 
 type RecordData = Record<string, unknown>;
 type User = { id: string };
@@ -41,6 +42,16 @@ function tool(name: string, description: string, properties: object, required: s
 }
 
 const tools = [
+  tool("upload_product_video", "Upload a supplied MP4 up to 40 MiB to the shared private Video Gallery. Use a unique video ID.", {
+    id: identifier, title: stringInput, description: { type: "string", minLength: 1, maxLength: 2000 }, file,
+  }, ["id", "title", "description", "file"], false, true),
+  tool("list_product_videos", "List product videos in the shared private Video Gallery.", {
+    id: identifier, limit,
+  }, [], true),
+  tool("attach_purchase_invoice", "Attach a supplied PDF, PNG or JPEG to an existing supplier purchase. Match the purchase reference and supplier exactly.", {
+    ref: identifier, supplier: stringInput, file, replace: { type: "boolean" },
+  }, ["ref", "supplier", "file"], false, true),
+  tool("record_purchase_and_profit","Record supplier purchase and internal profit against an existing sales invoice, optionally attach supplier PDF or screenshot. USD only. Does not change customer-facing total.", {number:identifier,ref:identifier,supplier:stringInput,date:{type:"string",format:"date"},sku:stringInput,description:stringInput,subtotal:money,shipping:money,duty:money,partners:{type:"integer",minimum:1,maximum:20},file}, ["number","ref","supplier","date","sku","description","subtotal","shipping","duty","partners"],false,true),
   tool("list_quotations", "List recent Hataki quotations or look up a quotation by ID. Prices are USD.", { id: identifier, limit }, [], true),
   tool("create_quotation", "Create a shared Hataki quotation using a unique quotation ID. A repeat with identical details is safe. Price is USD.", {
     id: identifier, client_name: stringInput, design_code: stringInput, ring_size: stringInput,
@@ -105,7 +116,7 @@ class Backend {
     const headers = new Headers(init.headers);
     headers.set("apikey", apiKey);
     headers.set("Authorization", "Bearer " + this.token);
-    return await fetch(base + path, { ...init, headers, redirect: "error", signal: AbortSignal.timeout(15000) });
+    return await fetch(base + path, { ...init, headers, redirect: "error", signal: AbortSignal.timeout(45000) });
   }
 
   async rows<T>(table: string, params: Record<string, string>, method = "GET", body?: unknown, prefer = "return=representation"): Promise<T[]> {
@@ -221,11 +232,11 @@ function downloadSource(value: unknown) {
   return url;
 }
 
-async function downloadAttachment(input: unknown) {
+async function downloadAttachment(input: unknown, maximum = maxFileBytes) {
   const source = record(input);
   inputText(source.file_id, "file ID");
   const response = await fetch(downloadSource(source.download_url), {
-    redirect: "error", signal: AbortSignal.timeout(20000),
+    redirect: "error", signal: AbortSignal.timeout(45000),
   }).catch(() => { throw new ToolError("The file could not be downloaded. Attach it again and retry."); });
   if (!response.ok || !response.body) throw new ToolError("The attachment is unavailable. Attach it again and retry.");
   const chunks: Uint8Array[] = [];
@@ -236,9 +247,9 @@ async function downloadAttachment(input: unknown) {
       const { done, value } = await reader.read();
       if (done) break;
       size += value.byteLength;
-      if (size > maxFileBytes) {
+      if (size > maximum) {
         await reader.cancel();
-        throw new ToolError("Attachments must be 10 MB or smaller.");
+        throw new ToolError("The attachment exceeds " + maximum / 1048576 + " MiB.");
       }
       chunks.push(value);
     }
@@ -363,9 +374,179 @@ async function createInvoice(db: Backend, business: string, user: User, args: Re
   throw new ToolError("Shared records changed during this save. Refresh and retry with the same invoice number.");
 }
 
+async function uploadObject(db: Backend, bucket: string, prefix: string, bytes: Uint8Array<ArrayBuffer>, format: { ext: string; mime: string }) {
+  const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+  const digest = Array.from(hash, byte => byte.toString(16).padStart(2, "0")).join("");
+  const path = prefix + "/" + digest + "." + format.ext;
+  const response = await db.request("/storage/v1/object/" + bucket + "/" + path, {
+    method: "POST", body: bytes, headers: { "Content-Type": format.mime, "x-upsert": "false" },
+  });
+  if (!response.ok && !(await db.request("/storage/v1/object/authenticated/" + bucket + "/" + path, { method: "HEAD" })).ok) {
+    throw new ToolError("Supabase could not store the uploaded file.");
+  }
+  return path;
+}
+
+async function productVideos(db: Backend, business: string, args: RecordData) {
+  return await db.rows<RecordData>("hataki_product_videos", {
+    business_id: "eq." + business, select: "id,title,description,path,created_at",
+    order: "created_at.desc,id.asc", limit: String(count(args.limit)),
+    ...(args.id === undefined ? {} : { id: "eq." + id(args.id) }),
+  });
+}
+
+function videoResult(row: RecordData) {
+  const { path, ...details } = row;
+  return details;
+}
+
+async function uploadProductVideo(db: Backend, business: string, args: RecordData) {
+  const videoId = id(args.id);
+  const title = inputText(args.title, "title");
+  const description = inputText(args.description, "description", 2000);
+  const [existing] = await productVideos(db, business, { id: videoId, limit: 1 });
+  if (existing && (existing.title !== title || existing.description !== description)) {
+    throw new ToolError("That video ID is already in use.");
+  }
+  const bytes = await downloadAttachment(args.file, maxVideoBytes);
+  if (bytes.length < 16 || String.fromCharCode(...bytes.subarray(4, 8)) !== "ftyp") throw new ToolError("Attach an MP4 video.");
+  const path = await uploadObject(db, "hataki-videos", business + "/" + videoId, bytes, { ext: "mp4", mime: "video/mp4" });
+  const [created] = await db.rows<RecordData>("hataki_product_videos", {
+    select: "id,title,description,path,created_at", on_conflict: "business_id,id",
+  }, "POST", { id: videoId, business_id: business, title, description, path }, "resolution=ignore-duplicates,return=representation");
+  if (created) return { created: true, video: videoResult(created) };
+  const [saved] = await productVideos(db, business, { id: videoId, limit: 1 });
+  if (saved?.path === path && saved.title === title && saved.description === description) {
+    return { created: false, video: videoResult(saved) };
+  }
+  throw new ToolError("That video ID is already in use.");
+}
+
+function purchaseRecords(state: Snapshot) {
+  if (!Array.isArray(state.data.purchases)) throw new ToolError("The shared purchase register is unavailable.");
+  return state.data.purchases as RecordData[];
+}
+
+async function saveSnapshot(db: Backend, business: string, user: User, state: Snapshot, data: RecordData) {
+  const updated = await db.rows<{ revision: number }>("hataki_shared_snapshots", {
+    business_id: "eq." + business, revision: "eq." + state.revision, select: "revision",
+  }, "PATCH", { data, revision: state.revision + 1, modified_by: user.id });
+  return updated.length === 1;
+}
+
+async function uploadPurchaseDocument(db: Backend, business: string, file: unknown) {
+  const bytes = await downloadAttachment(file);
+  const pdf = String.fromCharCode(...bytes.subarray(0, 5)) === "%PDF-";
+  const bucket = pdf ? "hataki-quotes" : "hataki-cad";
+  const path = await uploadObject(db, bucket, business + "/purchases", bytes, formatOf(bytes, pdf ? "pdf" : "cad"));
+  return bucket + "/" + path;
+}
+
+function matchingPurchase(purchases: RecordData[], ref: string, supplier: string) {
+  const matching = purchases.filter(purchase => purchase?.ref === ref && purchase.supplier === supplier);
+  if (matching.length > 1) throw new ToolError("More than one purchase matches that supplier and reference.");
+  return matching[0];
+}
+
+async function attachPurchaseInvoice(db: Backend, business: string, user: User, args: RecordData) {
+  const ref = id(args.ref);
+  const supplier = inputText(args.supplier, "supplier");
+  const initial = matchingPurchase(purchaseRecords(await snapshot(db, business)), ref, supplier);
+  if (!initial) throw new ToolError("Purchase not found.");
+  if (args.replace !== undefined && typeof args.replace !== "boolean") throw new ToolError("Replace must be true or false.");
+  const attachmentPath = await uploadPurchaseDocument(db, business, args.file);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const state = await snapshot(db, business);
+    const purchases = purchaseRecords(state);
+    const purchase = matchingPurchase(purchases, ref, supplier);
+    if (!purchase) throw new ToolError("Purchase not found.");
+    if (purchase.attachmentPath === attachmentPath) return { ref, attached: true };
+    if (purchase.attachmentPath && (args.replace !== true || initial.attachmentPath !== purchase.attachmentPath)) {
+      throw new ToolError("An attachment already exists or changed. Confirm the current attachment before replacing it.");
+    }
+    const next = purchases.map(item => item === purchase ? { ...item, attachmentPath } : item);
+    if (await saveSnapshot(db, business, user, state, { ...state.data, purchases: next })) return { ref, attached: true };
+  }
+  throw new ToolError("Shared records changed during the save. Retry.");
+}
+
+async function recordPurchase(db: Backend, business: string, user: User, args: RecordData) {
+  const no = id(args.number);
+  const ref = id(args.ref);
+  const supplier = inputText(args.supplier, "supplier");
+  const date = inputText(args.date, "date");
+  const sku = inputText(args.sku, "SKU");
+  const item = inputText(args.description, "description");
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !Number.isFinite(Date.parse(date)) ||
+      new Date(date).toISOString().slice(0, 10) !== date) throw new ToolError("Invalid purchase date.");
+  const subtotal = amount(args.subtotal);
+  const shipping = amount(args.shipping);
+  const duty = amount(args.duty);
+  const partners = args.partners;
+  if (typeof partners !== "number" || !Number.isInteger(partners) || partners < 1 || partners > 20) {
+    throw new ToolError("Partner count must be between 1 and 20.");
+  }
+  const costCents = Math.round(subtotal * 100) + Math.round(shipping * 100) + Math.round(duty * 100);
+  const cost = costCents / 100;
+  const purchaseId = crypto.randomUUID();
+
+  function plan(state: Awaited<ReturnType<typeof snapshot>>, attachmentPath?: string) {
+    const invoice = state.invoices.find(row => row?.no === no);
+    if (!invoice || invoice.currency !== "USD") throw new ToolError("USD sales invoice not found.");
+    const purchases = purchaseRecords(state);
+    const existing = matchingPurchase(purchases, ref, supplier);
+    if (existing && (existing.sku !== sku || existing.currency !== "USD" || Number(existing.cost) !== cost)) {
+      throw new ToolError("Purchase reference already exists with different details.");
+    }
+    if ((existing?.linkedSalesInvoice && existing.linkedSalesInvoice !== no) ||
+        (invoice.internalPurchaseId && invoice.internalPurchaseId !== existing?.id) ||
+        (invoice.internalCost != null && Number(invoice.internalCost) !== cost)) {
+      throw new ToolError("Existing purchase or internal cost differs. Review the invoice before retrying.");
+    }
+    if (attachmentPath && existing?.attachmentPath && existing.attachmentPath !== attachmentPath) {
+      throw new ToolError("Use attach_purchase_invoice to replace the existing purchase document.");
+    }
+
+    const profitCents = Math.round(amount(Number(invoice.total)) * 100) - costCents;
+    const baseShare = Math.trunc(profitCents / partners);
+    const remainder = profitCents - baseShare * partners;
+    const partnerShares = Array.from({ length: partners }, (_, position) =>
+      (baseShare + (position < Math.abs(remainder) ? Math.sign(remainder) : 0)) / 100);
+    const purchase = {
+      ...(existing ?? { id: purchaseId, ref, supplier, date, sku, item, qty: 1, currency: "USD",
+        subtotal, shipping, other: duty, cost, status: "Unconfirmed", source: "Supplier invoice" }),
+      linkedSalesInvoice: no, ...(attachmentPath ? { attachmentPath } : {}),
+    };
+    const internal = {
+      internalPurchaseId: purchase.id, internalCost: cost, internalSupplierInvoice: subtotal, internalShipping: shipping,
+      internalDuty: duty, internalProfit: profitCents / 100, profitSplitCount: partners,
+      profitPerPerson: partnerShares[0], profitPartnerShares: partnerShares,
+    };
+    const nextInvoices = state.invoices.map(row => row === invoice ? { ...row, ...internal } : row);
+    const nextPurchases = existing ? purchases.map(row => row === existing ? purchase : row) : [...purchases, purchase];
+    return {
+      data: { ...state.data, invoices: nextInvoices, purchases: nextPurchases },
+      result: { number: no, ref, cost, profit: internal.internalProfit, profitPerPerson: partnerShares[0], partnerShares, attachmentStored: Boolean(purchase.attachmentPath) },
+    };
+  }
+
+  plan(await snapshot(db, business));
+  const attachmentPath = args.file === undefined ? undefined : await uploadPurchaseDocument(db, business, args.file);
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const state = await snapshot(db, business);
+    const { data, result } = plan(state, attachmentPath);
+    if (equal(state.data, data) || await saveSnapshot(db, business, user, state, data)) return result;
+  }
+  throw new ToolError("Shared records changed during the save. Retry.");
+}
+
 async function execute(name: string, args: RecordData, db: Backend, user: User) {
   const business = await businessFor(db, user);
   switch (name) {
+    case "upload_product_video": return await uploadProductVideo(db, business, args);
+    case "list_product_videos": return { videos: (await productVideos(db, business, args)).map(videoResult) };
+    case "attach_purchase_invoice": return await attachPurchaseInvoice(db, business, user, args);
+    case "record_purchase_and_profit": return await recordPurchase(db,business,user,args);
     case "list_quotations": return await quotations(db, business, args);
     case "create_quotation": return await createQuotation(db, business, args);
     case "update_quotation_price": return await updateQuotationPrice(db, business, args);
@@ -383,7 +564,7 @@ Deno.serve(async request => {
   if (request.method === "GET" && path.endsWith("/.well-known/oauth-protected-resource")) {
     return json({ resource, authorization_servers: [issuer], scopes_supported: ["openid"], bearer_methods_supported: ["header"] });
   }
-  if (request.method === "GET" && path.endsWith("/health")) return json({ status: "online", mode: "oauth", version: "1.0.0" });
+  if (request.method === "GET" && path.endsWith("/health")) return json({ status: "online", mode: "oauth", version: "1.2.0" });
   let session;
   try {
     session = await authenticate(request);
@@ -418,7 +599,7 @@ Deno.serve(async request => {
       const requested = String(params.protocolVersion ?? "");
       return reply({
         protocolVersion: versions.includes(requested) ? requested : versions[versions.length - 1],
-        capabilities: { tools: {} }, serverInfo: { name: "hataki-mcp", version: "1.0.0" },
+        capabilities: { tools: {} }, serverInfo: { name: "hataki-mcp", version: "1.2.0" },
       });
     }
     case "ping": return reply({});
