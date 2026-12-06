@@ -586,7 +586,8 @@ async function updateInvoice(db:Backend,business:string,user:User,args:RecordDat
   const verified=await snapshot(db,business),saved=verified.invoices.find(x=>x.id===old.id);
   const stock=stockRecords(verified).find(x=>x.sku===saved?.sku&&x.saleInvoice===no);
   if(!saved||!stock||!Object.entries(patch).every(([k,v])=>equal(saved[k],v)))throw new ToolError("Could not verify invoice and inventory correction.");
-  return {invoice:invoiceResult(saved),inventory:{sku:stock.sku,status:stock.status,qty:stock.qty,saleInvoice:stock.saleInvoice}};
+  let pdf:RecordData={pdfStored:false};try{pdf=await generateSalesPdf(db,business,user,{number:no});}catch(error){console.error("Hataki PDF generation unavailable",no);pdf={pdfStored:false,error:"PDF storage unavailable"};}
+  return {invoice:invoiceResult(saved),inventory:{sku:stock.sku,status:stock.status,qty:stock.qty,saleInvoice:stock.saleInvoice},pdf:{stored:pdf.pdfStored===true}};
  }
  throw new ToolError("Shared record changed concurrently. Refresh and retry.");
 }
@@ -605,7 +606,7 @@ async function syncSoldInventory(db:Backend,business:string,user:User,args:Recor
  throw new ToolError("Stock changed concurrently. Retry.");
 }
 
-const managedActions=["dashboard","list_inventory","save_inventory","sync_sold_inventory","list_customers","save_customer","list_purchases","save_purchase","edit_purchase","record_payment","update_quotation","list_quotations","list_invoices","update_sales_invoice","create_sales_invoice","attach_purchase_invoice","attach_quotation_file","upload_product_video","replace_product_video","upload_product_photo","list_product_videos"];
+const managedActions=["generate_sales_invoice_pdf","get_sales_invoice_pdf","dashboard","list_inventory","save_inventory","sync_sold_inventory","list_customers","save_customer","list_purchases","save_purchase","edit_purchase","record_payment","update_quotation","list_quotations","list_invoices","update_sales_invoice","create_sales_invoice","attach_purchase_invoice","attach_quotation_file","upload_product_video","replace_product_video","upload_product_photo","list_product_videos"];
 function managedMoney(value:unknown,label:string){try{return amount(value);}catch{throw new ToolError("Invalid "+label+".");}}
 function managedDate(value:unknown,label:string){
  const date=inputText(value,label);
@@ -621,11 +622,102 @@ async function writeManaged(db:Backend,business:string,user:User,transform:(stat
  }
  throw new ToolError("Shared records changed. Refresh and retry.");
 }
+
+function pdfSalesBytes(invoice:RecordData):Uint8Array<ArrayBuffer>{
+ const clean=(value:unknown)=>String(value??"").normalize("NFKD").replace(/[^\x20-\x7e\n]/g," ").replace(/\r/g,"");
+ const lineWrap=(value:unknown):string[]=>{
+  const result:string[]=[];
+  for(const paragraph of clean(value).split("\n")){
+   let remainder=paragraph.trim();
+   if(!remainder){result.push("");continue;}
+   while(remainder.length>88){
+    let cut=remainder.lastIndexOf(" ",88);if(cut<30)cut=88;
+    result.push(remainder.slice(0,cut).trim());remainder=remainder.slice(cut).trim();
+   }
+   if(remainder)result.push(remainder);
+  }
+  return result;
+ };
+ const currency=String(invoice.currency||"USD"),amountText=(v:unknown)=>currency+" "+Number(v||0).toFixed(2);
+ const rows=[
+  "HATAKI JEWELLERY","SALES INVOICE","",
+  "Invoice: "+clean(invoice.no),"Date: "+clean(invoice.date),
+  "Bill to: "+clean(invoice.customer),
+  ...(invoice.email?["Email: "+clean(invoice.email)]:[]),
+  "","Item: "+clean(invoice.desc),
+  "Design / SKU: "+clean(invoice.sku),
+  ...(invoice.notes?["","NOTES",...lineWrap(invoice.notes)]:[
+    "","JEWELLERY SPECIFICATIONS",
+    "Metal: "+clean(invoice.purity)+" "+clean(invoice.metalColour),
+    "Chain length: "+clean(invoice.length),
+    "Diamond weight: "+clean(invoice.totalDiamondCt)+" ct",
+    "Diamond colour: "+clean(invoice.diamondColour),
+    "Diamond clarity: "+clean(invoice.diamondClarity)
+  ]),
+  "","-------------------------------------------------------------",
+  "Sale total: "+amountText(invoice.total),
+  "Received: "+amountText(invoice.received),
+  "Balance: "+amountText(invoice.balance),
+  "","Thank you for your business."
+ ];
+ const perPage=42,pages:string[][]=[];
+ for(let i=0;i<rows.length;i+=perPage)pages.push(rows.slice(i,i+perPage));
+ const escaped=(s:string)=>s.replace(/\\/g,"\\\\").replace(/\(/g,"\\(").replace(/\)/g,"\\)");
+ const objects:string[]=[];
+ objects[0]="<< /Type /Catalog /Pages 2 0 R >>";
+ objects[1]="<< /Type /Pages /Kids ["+pages.map((_,i)=>(4+i*2)+" 0 R").join(" ")+"] /Count "+pages.length+" >>";
+ objects[2]="<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>";
+ for(let i=0;i<pages.length;i++){
+  const pg=4+i*2,stream=pg+1;
+  objects[pg-1]="<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R >> >> /Contents "+stream+" 0 R >>";
+  const content=pages[i].map((t,j)=>"BT /F1 "+(j<2&&i===0?16:11)+" Tf 46 "+(786-j*17)+" Td ("+escaped(t)+") Tj ET").join("\n")+"\n";
+  objects[stream-1]="<< /Length "+new TextEncoder().encode(content).length+" >>\nstream\n"+content+"endstream";
+ }
+ const encoder=new TextEncoder();let full="%PDF-1.4\n%HATAKI\n";const offsets=[0];
+ for(let i=0;i<objects.length;i++){
+  offsets.push(encoder.encode(full).length);
+  full+=(i+1)+" 0 obj\n"+objects[i]+"\nendobj\n";
+ }
+ const xref=encoder.encode(full).length;
+ full+="xref\n0 "+(objects.length+1)+"\n0000000000 65535 f \n";
+ for(const offset of offsets.slice(1))full+=String(offset).padStart(10,"0")+" 00000 n \n";
+ full+="trailer\n<< /Size "+(objects.length+1)+" /Root 1 0 R >>\nstartxref\n"+xref+"\n%%EOF\n";
+ return encoder.encode(full);
+}
+async function generateSalesPdf(db:Backend,business:string,user:User,args:RecordData){
+ const no=id(args.number),initial=await snapshot(db,business),matches=initial.invoices.filter(x=>x.no===no);
+ if(matches.length!==1)throw new ToolError("Sales invoice not uniquely found.");
+ const invoice=matches[0], fingerprint=JSON.stringify(invoiceResult(invoice));
+ const bytes=pdfSalesBytes(invoice);
+ const path=await uploadObject(db,"hataki-quotes",business+"/sales-invoices/"+no,bytes,{ext:"pdf",mime:"application/pdf"});
+ for(let attempt=0;attempt<3;attempt++){
+  const state=await snapshot(db,business),current=state.invoices.find(x=>x.id===invoice.id);
+  if(!current||JSON.stringify(invoiceResult(current))!==fingerprint)throw new ToolError("Invoice changed while generating PDF. Retry.");
+  if(current.pdfPath===path)return {number:no,pdfStored:true,path};
+  const data={...state.data,invoices:state.invoices.map(x=>x===current?{...x,pdfPath:path}:x)};
+  if(await saveSnapshot(db,business,user,state,data))return {number:no,pdfStored:true,path};
+ }
+ throw new ToolError("PDF generation saved but invoice link changed; retry.");
+}
+async function getSalesPdf(db:Backend,business:string,args:RecordData){
+ const no=id(args.number),state=await snapshot(db,business),invoice=state.invoices.find(x=>x.no===no);
+ if(!invoice||typeof invoice.pdfPath!=="string"||!invoice.pdfPath.startsWith(business+"/sales-invoices/"+no+"/"))throw new ToolError("Invoice PDF not generated.");
+ const path=invoice.pdfPath;
+ const response=await db.request("/storage/v1/object/sign/hataki-quotes/"+path.split("/").map(encodeURIComponent).join("/"),{
+  method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({expiresIn:900})
+ });
+ if(!response.ok)throw new ToolError("Could not authorize PDF download.");
+ const answer=await response.json();
+ if(typeof answer.signedURL!=="string"||!answer.signedURL.startsWith("/object/sign/"))throw new ToolError("Invalid PDF download response.");
+ return {number:no,downloadUrl:base+"/storage/v1"+answer.signedURL,expiresInSeconds:900};
+}
 async function manageBusiness(db:Backend,business:string,user:User,args:RecordData){
  const action=inputText(args.action,"management action",80);
  const info=args.data===undefined?{}:record(args.data);
  const fileArg=args.file;
  const state=await snapshot(db,business);
+ if(action==="generate_sales_invoice_pdf")return await generateSalesPdf(db,business,user,info);
+ if(action==="get_sales_invoice_pdf")return await getSalesPdf(db,business,info);
  if(action==="dashboard"){
   const inv=state.invoices,purchases=purchaseRecords(state),stock=stockRecords(state),customers=managedCustomerRecords(state.data);
   const sum=(rows:RecordData[],key:string)=>Math.round(rows.reduce((a,x)=>a+Number(x[key]||0),0)*100)/100;
@@ -804,7 +896,7 @@ Deno.serve(async request => {
   if (request.method === "GET" && path.endsWith("/.well-known/oauth-protected-resource")) {
     return json({ resource, authorization_servers: [issuer], scopes_supported: ["openid"], bearer_methods_supported: ["header"] });
   }
-  if (request.method === "GET" && path.endsWith("/health")) return json({ status: "online", mode: "oauth", version: "1.6.0" });
+  if (request.method === "GET" && path.endsWith("/health")) return json({ status: "online", mode: "oauth", version: "1.7.0" });
   let session;
   try {
     session = await authenticate(request);
@@ -839,7 +931,7 @@ Deno.serve(async request => {
       const requested = String(params.protocolVersion ?? "");
       return reply({
         protocolVersion: versions.includes(requested) ? requested : versions[versions.length - 1],
-        capabilities: { tools: {} }, serverInfo: { name: "hataki-mcp", version: "1.6.0" },
+        capabilities: { tools: {} }, serverInfo: { name: "hataki-mcp", version: "1.7.0" },
       });
     }
     case "ping": return reply({});
