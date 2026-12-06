@@ -606,11 +606,11 @@ async function syncSoldInventory(db:Backend,business:string,user:User,args:Recor
  throw new ToolError("Stock changed concurrently. Retry.");
 }
 
-const managedActions=["generate_sales_invoice_pdf","get_sales_invoice_pdf","dashboard","list_inventory","save_inventory","sync_sold_inventory","list_customers","save_customer","list_purchases","save_purchase","edit_purchase","record_payment","update_quotation","list_quotations","list_invoices","update_sales_invoice","create_sales_invoice","attach_purchase_invoice","attach_quotation_file","upload_product_video","replace_product_video","upload_product_photo","list_product_videos"];
+const managedActions=["create_quotation","generate_sales_invoice_pdf","get_sales_invoice_pdf","dashboard","list_inventory","save_inventory","sync_sold_inventory","list_customers","save_customer","list_purchases","save_purchase","edit_purchase","record_payment","update_quotation","list_quotations","list_invoices","update_sales_invoice","create_sales_invoice","attach_purchase_invoice","attach_quotation_file","upload_product_video","replace_product_video","upload_product_photo","list_product_videos"];
 function managedMoney(value:unknown,label:string){try{return amount(value);}catch{throw new ToolError("Invalid "+label+".");}}
 function managedDate(value:unknown,label:string){
- const date=inputText(value,label);
- if(!/^\d{4}-\d{2}-\d{2}$/.test(date)||new Date(date).toISOString().slice(0,10)!==date)throw new ToolError("Invalid "+label+".");
+ const date=inputText(value,label),time=Date.parse(date);
+ if(!/^\d{4}-\d{2}-\d{2}$/.test(date)||!Number.isFinite(time)||new Date(time).toISOString().slice(0,10)!==date)throw new ToolError("Invalid "+label+".");
  return date;
 }
 function managedCustomerRecords(data:RecordData){if(!Array.isArray(data.customers))throw new ToolError("Customer register unavailable.");return data.customers as RecordData[];}
@@ -728,6 +728,7 @@ async function manageBusiness(db:Backend,business:string,user:User,args:RecordDa
  if(action==="list_purchases")return {purchases:purchaseRecords(state).filter(x=>info.ref===undefined||x.ref===id(info.ref)).slice(0,count(info.limit))};
  if(action==="list_invoices")return await invoices(db,business,{number:info.number,limit:info.limit});
  if(action==="list_quotations")return await quotations(db,business,{id:info.id,limit:info.limit});
+ if(action==="create_quotation")return await createQuotation(db,business,info);
  if(action==="sync_sold_inventory")return await syncSoldInventory(db,business,user,{number:info.number});
  if(action==="update_sales_invoice")return await updateInvoice(db,business,user,info);
  if(action==="create_sales_invoice")return await createInvoice(db,business,user,info);
@@ -752,13 +753,14 @@ async function manageBusiness(db:Backend,business:string,user:User,args:RecordDa
   const allowedNumbers=["retail","wholesale","weight","stoneWeightCt","totalDiamondCt"];
   const patch:RecordData={sku,name};
   for(const k of allowedText){if(info[k]!==undefined)patch[k]=inputText(info[k],k);}
-  for(const k of allowedNumbers){if(info[k]!==undefined)patch[k]=managedMoney(info[k],k);}
+  for(const k of allowedNumbers){if(info[k]!==undefined){const v=info[k];if(k==="retail"||k==="wholesale")patch[k]=managedMoney(v,k);else{if(typeof v!=="number"||!Number.isFinite(v)||v<0||v>1000000||Math.abs(v*10000-Math.round(v*10000))>0.00001)throw new ToolError("Invalid jewellery weight: "+k);patch[k]=v;}}}
   if(info.qty!==undefined){if(!Number.isInteger(info.qty)||info.qty<0||info.qty>100000)throw new ToolError("Invalid quantity.");patch.qty=info.qty;}
+  if(info.status!==undefined){if(!["Available","Reserved","Out of stock"].includes(info.status))throw new ToolError("Set sold status through linked invoice.");patch.status=info.status;}
   return await writeManaged(db,business,user,state=>{
    const stock=stockRecords(state),found=stock.filter(x=>x.sku===sku);
    if(found.length>1)throw new ToolError("Duplicate SKU in inventory.");
    const old=found[0];
-   if(old?.saleInvoice && (patch.qty!==undefined&&patch.qty!==old.qty))throw new ToolError("Sold inventory quantity can only change through sales reconciliation.");
+   if(old?.saleInvoice && ((patch.qty!==undefined&&patch.qty!==old.qty)||(patch.status!==undefined&&patch.status!==old.status)))throw new ToolError("Sold inventory can only change through sales reconciliation.");
    if(!old&&patch.qty===undefined)throw new ToolError("Quantity is required for a new inventory item.");
    const next={...(old??{id:crypto.randomUUID(),status:"Available",category:"Diamond"}),...patch};
    return {data:{...state.data,stock:old?stock.map(x=>x===old?next:x):[...stock,next]},result:{stock:next}};
@@ -791,10 +793,13 @@ async function manageBusiness(db:Backend,business:string,user:User,args:RecordDa
      throw new ToolError("Supplier reference exists. Use edit_purchase.");
     }
     const stock=stockRecords(state),existingStock=stock.filter(x=>x.sku===sku);
-    if(existingStock.length)throw new ToolError("This SKU exists. Review inventory before creating another purchase.");
+    if(existingStock.length>1)throw new ToolError("Multiple stock entries share this SKU.");
+    if(existingStock[0]&&(existingStock[0].saleInvoice||existingStock[0].status==="Sold"))throw new ToolError("Existing stock is sold; reconcile before adding another purchase.");
     const purchase={id:crypto.randomUUID(),ref,supplier,sku,item,date,qty,subtotal,shipping,other:duty,cost,currency:"USD",status:"Unconfirmed",source:"Supplier invoice"};
     const itemStock={id:crypto.randomUUID(),sku,name:item,qty,status:"Available",category:"Diamond",wholesale:cost,retail:0};
-    return {data:{...state.data,purchases:[...purchases,purchase],stock:[...stock,itemStock]},result:{purchase,stock:itemStock}};
+    const recordedStock=existingStock[0]?{...existingStock[0],wholesale:cost}:itemStock;
+    const stockItems=existingStock[0]?stock.map(x=>x===existingStock[0]?recordedStock:x):[...stock,recordedStock];
+    return {data:{...state.data,purchases:[...purchases,purchase],stock:stockItems},result:{purchase,stock:recordedStock}};
    });
   }
   const subtotal=managedMoney(info.subtotal,"subtotal"),shipping=managedMoney(info.shipping??0,"shipping"),duty=managedMoney(info.duty??0,"duty");
@@ -832,6 +837,7 @@ async function manageBusiness(db:Backend,business:string,user:User,args:RecordDa
   if(!Object.keys(patch).length)throw new ToolError("No quotation fields provided.");
   const [old]=await db.rows<RecordData>("hataki_quotations",{id:"eq."+qid,business_id:"eq."+business,select:exposedQuote});
   if(!old)throw new ToolError("Quotation not found.");
+  if(patch.diamond_details){const deepMerge=(orig:RecordData,delta:RecordData):RecordData=>{const result={...orig};for(const [key,val] of Object.entries(delta)){const prev=result[key];result[key]=(val&&typeof val==="object"&&!Array.isArray(val)&&prev&&typeof prev==="object"&&!Array.isArray(prev))?deepMerge(prev as RecordData,val as RecordData):val;}return result;};patch.diamond_details=deepMerge(record(old.diamond_details||{}),record(patch.diamond_details));}
   const changes=Object.fromEntries(Object.entries(patch).filter(([k,v])=>!equal(old[k],v)));
   if(!Object.keys(changes).length)return {quotation:quoteResult(old),updated:false};
   const updated=await db.rows<RecordData>("hataki_quotations",{id:"eq."+qid,business_id:"eq."+business,updated_at:"eq."+old.updated_at,select:exposedQuote},"PATCH",{...changes,updated_at:new Date().toISOString()});
@@ -896,7 +902,7 @@ Deno.serve(async request => {
   if (request.method === "GET" && path.endsWith("/.well-known/oauth-protected-resource")) {
     return json({ resource, authorization_servers: [issuer], scopes_supported: ["openid"], bearer_methods_supported: ["header"] });
   }
-  if (request.method === "GET" && path.endsWith("/health")) return json({ status: "online", mode: "oauth", version: "1.7.0" });
+  if (request.method === "GET" && path.endsWith("/health")) return json({ status: "online", mode: "oauth", version: "1.8.0" });
   let session;
   try {
     session = await authenticate(request);
@@ -931,7 +937,7 @@ Deno.serve(async request => {
       const requested = String(params.protocolVersion ?? "");
       return reply({
         protocolVersion: versions.includes(requested) ? requested : versions[versions.length - 1],
-        capabilities: { tools: {} }, serverInfo: { name: "hataki-mcp", version: "1.7.0" },
+        capabilities: { tools: {} }, serverInfo: { name: "hataki-mcp", version: "1.8.0" },
       });
     }
     case "ping": return reply({});
